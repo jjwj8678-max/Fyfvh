@@ -931,6 +931,13 @@
       audioEl.addEventListener('ended', () => nextTrack(true));
       audioEl.addEventListener('waiting', () => { state.isBuffering = true; updatePlayButtonUI(); });
       audioEl.addEventListener('playing', () => { state.isBuffering = false; state.isPlaying = true; updatePlayButtonUI(); });
+      audioEl.addEventListener('error', () => {
+        state.isBuffering = false;
+        state.isPlaying = false;
+        updatePlayButtonUI();
+        showIsland('تعذر تشغيل هذا المصدر — جاري تجربة المقطع التالي...');
+        setTimeout(() => nextTrack(false), 700);
+      });
 
       function seekFromX(x) {
         const rect = scrubberWrap.getBoundingClientRect();

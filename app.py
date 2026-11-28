@@ -11,7 +11,7 @@ import yt_dlp
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
-app = FastAPI(title="Liquid Music Server", version="1.0.0")
+app = FastAPI(title="Liquid Music Server", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -21,9 +21,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Simple in-memory TTL cache for extracted audio stream URLs (15 minutes)
 _STREAM_CACHE: Dict[str, Dict[str, Any]] = {}
 CACHE_TTL_SECONDS = 900
+
+YDL_EXTRACTOR_ARGS = {
+    "youtube": {
+        "player_client": ["ios", "android_vr", "android", "tv_embedded"],
+    }
+}
 
 
 def _clean_cache() -> None:
@@ -33,36 +38,65 @@ def _clean_cache() -> None:
         _STREAM_CACHE.pop(k, None)
 
 
-def _extract_audio_info(video_id: str) -> Dict[str, Any]:
+def _extract_audio_info(track_id: str, force_refresh: bool = False) -> Dict[str, Any]:
     _clean_cache()
-    cached = _STREAM_CACHE.get(video_id)
-    if cached and (time.time() - cached["ts"] < CACHE_TTL_SECONDS):
-        return cached
+    if not force_refresh:
+        cached = _STREAM_CACHE.get(track_id)
+        if cached and (time.time() - cached["ts"] < CACHE_TTL_SECONDS):
+            return cached
 
-    url = f"https://www.youtube.com/watch?v={video_id}"
+    if track_id.startswith("sc_"):
+        # SoundCloud URL encoded in cache or direct lookup
+        cached_meta = _STREAM_CACHE.get("meta_" + track_id)
+        target_url = cached_meta["webpage_url"] if cached_meta else f"https://soundcloud.com/{track_id[3:]}"
+    elif track_id.startswith("http"):
+        target_url = track_id
+    else:
+        target_url = f"https://www.youtube.com/watch?v={track_id}"
+
     ydl_opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+        "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
+        "extractor_args": YDL_EXTRACTOR_ARGS,
     }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(target_url, download=False)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"تعذر استخراج الصوت: {exc}")
 
-    if not info or not info.get("url"):
-        raise HTTPException(status_code=404, detail="تعذر استخراج الصوت لهذا المقطع")
+    # Pick best direct audio URL from formats if top-level url missing
+    stream_url = (info or {}).get("url")
+    ext = (info or {}).get("ext", "m4a")
+    headers = (info or {}).get("http_headers") or {}
+    if not stream_url and info and info.get("formats"):
+        audio_formats = [
+            f for f in info["formats"]
+            if f.get("url") and f.get("acodec") not in (None, "none")
+        ]
+        if audio_formats:
+            chosen = audio_formats[-1]
+            stream_url = chosen["url"]
+            ext = chosen.get("ext", "m4a")
+            headers = chosen.get("http_headers") or headers
 
+    if not stream_url:
+        raise HTTPException(status_code=404, detail="تعذر استخراج رابط الصوت لهذا المقطع")
+
+    mime = "audio/mpeg" if ext == "mp3" else ("audio/webm" if ext == "webm" else "audio/mp4")
     entry = {
         "ts": time.time(),
-        "url": info["url"],
-        "mime": "audio/mp4" if info.get("ext") in ("m4a", "mp4") else "audio/webm",
-        "headers": info.get("http_headers") or {},
-        "duration": info.get("duration") or 0,
-        "title": info.get("title") or video_id,
-        "artist": info.get("uploader") or info.get("channel") or "YouTube",
+        "url": stream_url,
+        "mime": mime,
+        "headers": headers,
+        "duration": (info or {}).get("duration") or 0,
+        "title": (info or {}).get("title") or track_id,
+        "artist": (info or {}).get("uploader") or (info or {}).get("channel") or "Audio",
     }
-    _STREAM_CACHE[video_id] = entry
+    _STREAM_CACHE[track_id] = entry
     return entry
 
 
@@ -89,32 +123,51 @@ def search_tracks(
         "no_warnings": True,
         "extract_flat": True,
         "skip_download": True,
+        "extractor_args": YDL_EXTRACTOR_ARGS,
     }
-    search_query = f"ytsearch{limit}:{q}"
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            result = ydl.extract_info(search_query, download=False)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"فشل البحث: {exc}")
 
-    entries = (result or {}).get("entries") or []
     tracks: List[Dict[str, Any]] = []
-    for item in entries:
-        if not item or not item.get("id"):
+
+    # 1) Try SoundCloud first? No, try YouTube search + SoundCloud fallback for reliability
+    for prefix, is_sc in ((f"ytsearch{limit}:{q}", False), (f"scsearch{min(limit, 10)}:{q}", True)):
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                result = ydl.extract_info(prefix, download=False)
+            entries = (result or {}).get("entries") or []
+            for item in entries:
+                if not item or not item.get("id"):
+                    continue
+                raw_id = str(item["id"])
+                if is_sc:
+                    tid = "sc_" + raw_id
+                    webpage_url = item.get("url") or item.get("webpage_url") or ""
+                    if webpage_url:
+                        _STREAM_CACHE["meta_" + tid] = {"ts": time.time(), "webpage_url": webpage_url}
+                    art = item.get("thumbnail") or ""
+                    src_url = webpage_url
+                else:
+                    tid = raw_id
+                    art = f"/api/artwork/{tid}"
+                    src_url = f"https://www.youtube.com/watch?v={tid}"
+                tracks.append(
+                    {
+                        "id": tid,
+                        "title": item.get("title") or "مقطع بدون عنوان",
+                        "artist": item.get("channel") or item.get("uploader") or ("SoundCloud" if is_sc else "YouTube Audio"),
+                        "duration": int(item.get("duration") or 0),
+                        "artwork": art,
+                        "audioUrl": f"/api/stream/{tid}",
+                        "sourceUrl": src_url,
+                    }
+                )
+        except Exception:
             continue
-        vid = item["id"]
-        tracks.append(
-            {
-                "id": vid,
-                "title": item.get("title") or "مقطع بدون عنوان",
-                "artist": item.get("channel") or item.get("uploader") or "YouTube Audio",
-                "duration": int(item.get("duration") or 0),
-                "artwork": f"/api/artwork/{vid}",
-                "audioUrl": f"/api/stream/{vid}",
-                "sourceUrl": f"https://www.youtube.com/watch?v={vid}",
-            }
-        )
-    return {"results": tracks}
+        if len(tracks) >= limit:
+            break
+
+    if not tracks:
+        raise HTTPException(status_code=502, detail="لم يتم العثور على نتائج")
+    return {"results": tracks[:limit]}
 
 
 @app.get("/api/artwork/{video_id}")
@@ -141,29 +194,35 @@ async def proxy_artwork(video_id: str) -> Response:
     raise HTTPException(status_code=404, detail="Artwork not found")
 
 
-@app.get("/api/stream/{video_id}")
-async def stream_audio(video_id: str, request: Request) -> StreamingResponse:
-    info = _extract_audio_info(video_id)
-    upstream_url: str = info["url"]
-    req_headers: Dict[str, str] = {
-        "User-Agent": info["headers"].get(
-            "User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        )
-    }
+@app.get("/api/stream/{track_id}")
+async def stream_audio(track_id: str, request: Request) -> StreamingResponse:
+    info = _extract_audio_info(track_id)
+    req_headers: Dict[str, str] = dict(info.get("headers") or {})
+    if "User-Agent" not in req_headers:
+        req_headers["User-Agent"] = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+
     range_header: Optional[str] = request.headers.get("range")
     if range_header:
         req_headers["Range"] = range_header
 
     client = httpx.AsyncClient(timeout=30.0, follow_redirects=True)
-    upstream_req = client.build_request("GET", upstream_url, headers=req_headers)
+    upstream_req = client.build_request("GET", info["url"], headers=req_headers)
     upstream_resp = await client.send(upstream_req, stream=True)
 
     if upstream_resp.status_code not in (200, 206):
         await upstream_resp.aclose()
+        # Retry once with fresh extraction
+        info = _extract_audio_info(track_id, force_refresh=True)
+        req_headers = dict(info.get("headers") or {})
+        if range_header:
+            req_headers["Range"] = range_header
+        upstream_req = client.build_request("GET", info["url"], headers=req_headers)
+        upstream_resp = await client.send(upstream_req, stream=True)
+
+    if upstream_resp.status_code not in (200, 206):
+        await upstream_resp.aclose()
         await client.aclose()
-        # Invalidate cache and retry once
-        _STREAM_CACHE.pop(video_id, None)
+        _STREAM_CACHE.pop(track_id, None)
         raise HTTPException(status_code=502, detail="تعذر بث الصوت حالياً")
 
     resp_headers = {
