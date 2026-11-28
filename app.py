@@ -68,6 +68,9 @@ def _extract_audio_info(video_id: str) -> Dict[str, Any]:
 
 @app.get("/")
 def serve_index() -> FileResponse:
+    root_index = BASE_DIR / "index.html"
+    if root_index.exists():
+        return FileResponse(root_index)
     return FileResponse(STATIC_DIR / "index.html")
 
 
