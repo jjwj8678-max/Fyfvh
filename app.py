@@ -11,7 +11,7 @@ import yt_dlp
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
-app = FastAPI(title="Liquid Music Server", version="1.1.0")
+app = FastAPI(title="Liquid Music Server", version="1.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -38,6 +38,32 @@ def _clean_cache() -> None:
         _STREAM_CACHE.pop(k, None)
 
 
+def _pick_progressive_audio(info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    formats = (info or {}).get("formats") or []
+    # Strictly prefer direct progressive HTTP/HTTPS audio (never m3u8/HLS) so HTML5 <audio> plays everywhere
+    progressive = [
+        f for f in formats
+        if f.get("url")
+        and f.get("acodec") not in (None, "none")
+        and str(f.get("protocol", "")).startswith("http")
+        and "m3u8" not in str(f.get("protocol", ""))
+        and "m3u8" not in str(f.get("url", ""))
+    ]
+    if progressive:
+        # Prefer mp3 or m4a
+        mp3_or_m4a = [f for f in progressive if f.get("ext") in ("mp3", "m4a", "mp4")]
+        return (mp3_or_m4a[-1] if mp3_or_m4a else progressive[-1])
+
+    top_url = (info or {}).get("url")
+    if top_url and "m3u8" not in top_url:
+        return {
+            "url": top_url,
+            "ext": (info or {}).get("ext", "mp3"),
+            "http_headers": (info or {}).get("http_headers") or {},
+        }
+    return None
+
+
 def _extract_audio_info(track_id: str, force_refresh: bool = False) -> Dict[str, Any]:
     _clean_cache()
     if not force_refresh:
@@ -46,16 +72,17 @@ def _extract_audio_info(track_id: str, force_refresh: bool = False) -> Dict[str,
             return cached
 
     if track_id.startswith("sc_"):
-        # SoundCloud URL encoded in cache or direct lookup
         cached_meta = _STREAM_CACHE.get("meta_" + track_id)
-        target_url = cached_meta["webpage_url"] if cached_meta else f"https://soundcloud.com/{track_id[3:]}"
+        if not cached_meta or not cached_meta.get("webpage_url"):
+            raise HTTPException(status_code=404, detail="رابط المقطع غير متوفر، أعد البحث")
+        target_url = cached_meta["webpage_url"]
     elif track_id.startswith("http"):
         target_url = track_id
     else:
         target_url = f"https://www.youtube.com/watch?v={track_id}"
 
     ydl_opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
+        "format": "http_mp3_128/bestaudio[protocol^=http][ext=mp3]/bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http]/bestaudio",
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
@@ -68,30 +95,17 @@ def _extract_audio_info(track_id: str, force_refresh: bool = False) -> Dict[str,
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"تعذر استخراج الصوت: {exc}")
 
-    # Pick best direct audio URL from formats if top-level url missing
-    stream_url = (info or {}).get("url")
-    ext = (info or {}).get("ext", "m4a")
-    headers = (info or {}).get("http_headers") or {}
-    if not stream_url and info and info.get("formats"):
-        audio_formats = [
-            f for f in info["formats"]
-            if f.get("url") and f.get("acodec") not in (None, "none")
-        ]
-        if audio_formats:
-            chosen = audio_formats[-1]
-            stream_url = chosen["url"]
-            ext = chosen.get("ext", "m4a")
-            headers = chosen.get("http_headers") or headers
+    chosen = _pick_progressive_audio(info)
+    if not chosen or not chosen.get("url"):
+        raise HTTPException(status_code=404, detail="تعذر إيجاد صيغة صوت مباشرة")
 
-    if not stream_url:
-        raise HTTPException(status_code=404, detail="تعذر استخراج رابط الصوت لهذا المقطع")
-
+    ext = chosen.get("ext", "mp3")
     mime = "audio/mpeg" if ext == "mp3" else ("audio/webm" if ext == "webm" else "audio/mp4")
     entry = {
         "ts": time.time(),
-        "url": stream_url,
+        "url": chosen["url"],
         "mime": mime,
-        "headers": headers,
+        "headers": chosen.get("http_headers") or (info or {}).get("http_headers") or {},
         "duration": (info or {}).get("duration") or 0,
         "title": (info or {}).get("title") or track_id,
         "artist": (info or {}).get("uploader") or (info or {}).get("channel") or "Audio",
@@ -128,8 +142,8 @@ def search_tracks(
 
     tracks: List[Dict[str, Any]] = []
 
-    # 1) Try SoundCloud first? No, try YouTube search + SoundCloud fallback for reliability
-    for prefix, is_sc in ((f"ytsearch{limit}:{q}", False), (f"scsearch{min(limit, 10)}:{q}", True)):
+    # Prioritize SoundCloud FIRST (never blocked on cloud IPs, full Arabic catalog), then YouTube
+    for prefix, is_sc in ((f"scsearch{limit}:{q}", True), (f"ytsearch{min(limit, 8)}:{q}", False)):
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 result = ydl.extract_info(prefix, download=False)
@@ -139,10 +153,11 @@ def search_tracks(
                     continue
                 raw_id = str(item["id"])
                 if is_sc:
-                    tid = "sc_" + raw_id
                     webpage_url = item.get("url") or item.get("webpage_url") or ""
-                    if webpage_url:
-                        _STREAM_CACHE["meta_" + tid] = {"ts": time.time(), "webpage_url": webpage_url}
+                    if not webpage_url:
+                        continue
+                    tid = "sc_" + raw_id
+                    _STREAM_CACHE["meta_" + tid] = {"ts": time.time(), "webpage_url": webpage_url}
                     art = item.get("thumbnail") or ""
                     src_url = webpage_url
                 else:
@@ -211,7 +226,6 @@ async def stream_audio(track_id: str, request: Request) -> StreamingResponse:
 
     if upstream_resp.status_code not in (200, 206):
         await upstream_resp.aclose()
-        # Retry once with fresh extraction
         info = _extract_audio_info(track_id, force_refresh=True)
         req_headers = dict(info.get("headers") or {})
         if range_header:
